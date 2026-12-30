@@ -42,7 +42,7 @@ It skips an upstream version when the corresponding PLUM Bridge release
 already exists. A manual workflow run is also available.
 
 - The upstream tag is resolved to one exact commit.
-- Available languages are discovered from upstream source (currently 28).
+- Available languages are discovered from the upstream source.
 - The patch must apply cleanly, and the native protocol tests must pass.
 - All language builds and binary validation must succeed.
 - A normal GitHub release is published only when all assets are present.
@@ -57,21 +57,23 @@ Clone the desired Tasmota release into an unmodified directory named
 upstream, then run from this repository:
 
     python scripts/prepare.py upstream en_GB
-    python -m pip install pioarduino==6.2.2
+    # Install the build tools specified in .github/workflows/build.yml.
+    python -m pip install pioarduino
     cd upstream
     platformio run -e plum-bridge-native-test
 
 Replace en_GB with another locale from upstream/tasmota/language.
-For the original 15.3.0 build, PlatformIO 6.1.19 was used instead.
+Use the toolchain version specified in the workflow for the corresponding
+release when reproducing a build.
 
 To run the native tests from this repository after applying the patch:
 
     g++ -std=c++11 -Wall -Wextra -Werror -Iupstream/tasmota/include source/native-status-test.cpp -o plum-test
     ./plum-test
 
-The original 15.3.0 image was tested on an ESP8285 with an ecoMAX800 D2.
-The 16.1.0 build has been compiled and unit-tested, but has not been
-installed on that device.
+The bridge has been tested on an ESP8285 connected to an ecoMAX800 D2.
+Automated builds are validated in CI; hardware compatibility is not
+verified independently for every upstream release.
 
 ## License
 
