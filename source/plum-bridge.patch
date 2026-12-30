@@ -1,0 +1,317 @@
+diff --git a/tasmota/include/plum_status_fallback.h b/tasmota/include/plum_status_fallback.h
+new file mode 100644
+index 0000000..6dd8d14
+--- /dev/null
++++ b/tasmota/include/plum_status_fallback.h
+@@ -0,0 +1,139 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++// PLUM status-only fallback. No configuration or credential parser.
++#pragma once
++#include <stdint.h>
++#include <stddef.h>
++
++namespace PlumStatus {
++inline uint8_t checksum(const uint8_t *p, size_t n) {
++  uint8_t b=0;
++  while(n--) b ^= *p++;
++  return b;
++}
++inline size_t finish(uint8_t *out, size_t n, uint8_t type) {
++  size_t total=n+2;
++  out[0]=0x68; out[1]=total & 255; out[2]=total >> 8;
++  out[3]=0x45; out[4]=0x56; out[5]=0x30; out[6]=5; out[7]=type;
++  out[n]=checksum(out,n); out[n+1]=0x16;
++  return total;
++}
++// Network payload layout matches PyPlumIO NetworkInfoStructure.
++inline size_t network(uint8_t *out, const uint8_t *ip, const uint8_t *mask,
++                      const uint8_t *gw, bool connected, bool mqtt,
++                      uint8_t encryption, uint8_t quality,
++                      const char *ssid, size_t len) {
++  if(len>32) return 0;
++  for(size_t i=0;i<len;i++) if(uint8_t(ssid[i])<32 || uint8_t(ssid[i])>126) return 0;
++  for(size_t i=0;i<43+len;i++) out[i]=0;
++  out[8]=1;
++  out[13]=255; out[14]=255; out[15]=255; // disconnected Ethernet mask
++  for(size_t i=0;i<4;i++) {
++    out[22+i]=ip[i]; out[26+i]=mask[i]; out[30+i]=gw[i];
++  }
++  out[34]=mqtt && connected;
++  out[35]=connected ? encryption : 0;
++  out[36]=connected ? quality : 0;
++  out[37]=connected;
++  out[42]=len;
++  for(size_t i=0;i<len;i++) out[43+i]=ssid[i];
++  return finish(out,43+len,0xb0);
++}
++inline size_t version(uint8_t *out,uint32_t v) {
++  for(size_t i=0;i<25;i++) out[i]=0;
++  out[8]=0xff;out[9]=0xff;out[10]=5;out[11]=0x7a;
++  out[16]=(v>>24)&255;out[18]=(v>>16)&255;out[20]=(v>>8)&255;
++  out[22]=0x56;
++  return finish(out,23,0xc0);
++}
++// One owner at a time. On every TCP transition requalify the bus.
++struct Ownership {
++  uint32_t last_tcp=0, last_master=0, last_status=0, started=0;
++  uint8_t seen=0;
++  bool external=false, tcp=false, initialized=false;
++  void sample(uint32_t now,bool connected) {
++    if(!initialized) {started=now;initialized=true;}
++    if(connected!=tcp) {seen=0;last_master=now;tcp=connected;last_tcp=now;}
++    if(connected) last_tcp=now;
++  }
++  void observe(const uint8_t *h,uint16_t len,uint32_t now) {
++    if(h[4]==0x56) external=true;
++    if(h[3]==0 && h[4]==0x45 && h[5]==0x1d && h[6]==7 &&
++       h[7]==0x08 && len==342) {
++      if(seen && uint32_t(now-last_master)>4000) seen=0;
++      if(seen<3) ++seen;
++      last_master=now;
++    }
++  }
++  bool permit(uint32_t now,const uint8_t *h,uint16_t len) const {
++    return initialized && !tcp && !external && seen>=3 &&
++      uint32_t(now-started)>=10000 && uint32_t(now-last_tcp)>=10000 &&
++      uint32_t(now-last_master)<=4000 && len==10 &&
++      h[3]==0x56 && h[4]==0x45 && h[5]==0x1d && h[6]==7 &&
++      (h[7]==0x40 || (h[7]==0x30 && uint32_t(now-last_status)>=5000));
++  }
++};
++// Suppress the observed panel configuration message class on the TCP stream.
++// Only keep a short header; never buffer or decode the configuration payload.
++struct PrivacyGate {
++  uint8_t header[8]={};
++  uint16_t pos=0, len=0;
++  bool suppress=false;
++  uint32_t last=0, dropped=0, truncated=0;
++  // A call can emit at most 8 bytes into the caller's output buffer.
++  size_t feed(uint8_t b,uint32_t now,uint8_t *out) {
++    if(pos && uint32_t(now-last)>100) {
++      // Fail closed on incomplete frames, resume only at a new frame start.
++      pos=0;len=0;suppress=false;++truncated;
++    }
++    last=now;
++    if(!pos && b!=0x68) return 0;
++    if(pos<8) {
++      header[pos++]=b;
++      if(pos==3) {
++        len=uint16_t(header[1]) | (uint16_t(header[2])<<8);
++        if(len<10 || len>2048) {pos=0;len=0;++truncated;}
++      }
++      if(pos!=8) return 0;
++      // This classification deliberately does not depend on field offsets,
++      // encoding, values, or a valid checksum.
++      suppress=(header[4]==0x50 && header[7]==0x3c);
++      if(suppress) {++dropped;return 0;}
++      for(size_t i=0;i<8;i++) out[i]=header[i];
++      return 8;
++    }
++    const bool blocked=suppress;
++    if(++pos>=len) {pos=0;len=0;suppress=false;}
++    if(blocked) return 0;
++    out[0]=b;
++    return 1;
++  }
++};
++// Streaming validation: retain only the 8-byte header and XOR checksum.
++struct Parser {
++  uint8_t h[8]={};
++  uint16_t pos=0, len=0;
++  uint8_t sum=0;
++  uint32_t last=0;
++  bool feed(uint8_t byte,uint32_t now) {
++    if(pos && uint32_t(now-last)>100) pos=0;
++    last=now;
++    if(!pos) {
++      if(byte!=0x68) return false;
++      sum=0;len=0;
++    }
++    if(pos<8) h[pos]=byte;
++    if(pos==2) {
++      len=uint16_t(h[1]) | (uint16_t(h[2])<<8);
++      if(len<10 || len>2048) {pos=0;return false;}
++    }
++    if(len && pos==len-1) {
++      bool valid=(byte==0x16 && sum==0);
++      pos=0;
++      return valid;
++    }
++    sum ^= byte;
++    pos++;
++    return false;
++  }
++};
++}
+diff --git a/tasmota/include/tasmota_configurations.h b/tasmota/include/tasmota_configurations.h
+index d99d828..0b87bf9 100644
+--- a/tasmota/include/tasmota_configurations.h
++++ b/tasmota/include/tasmota_configurations.h
+@@ -773,7 +773,7 @@
+ #undef USE_DYP                                   // Disable support for DYP ME-007 ultrasonic distance sensor, serial port version (+0k5 code)
+ #undef USE_SERIAL_BRIDGE                         // Disable support for software Serial Bridge
+ #undef USE_MODBUS_BRIDGE                         // Disable support for software Modbus Bridge (+3k code)
+-#undef USE_TCP_BRIDGE                            // Disable support for Serial to TCP bridge (+1.3k code)
++#define USE_TCP_BRIDGE                            // Disable support for Serial to TCP bridge (+1.3k code)
+ #undef USE_MP3_PLAYER                            // Disable DFPlayer Mini MP3 Player RB-DFR-562 commands: play, volume and stop
+ #undef USE_AZ7798                                // Disable support for AZ-Instrument 7798 CO2 datalogger
+ #undef USE_PN532_HSU                             // Disable support for PN532 using HSU (Serial) interface (+1k8 code, 140 bytes mem)
+diff --git a/tasmota/tasmota_xdrv_driver/xdrv_41_tcp_bridge.ino b/tasmota/tasmota_xdrv_driver/xdrv_41_tcp_bridge.ino
+index ee1df80..176a952 100644
+--- a/tasmota/tasmota_xdrv_driver/xdrv_41_tcp_bridge.ino
++++ b/tasmota/tasmota_xdrv_driver/xdrv_41_tcp_bridge.ino
+@@ -42,12 +42,85 @@ bool         tcp_serial = false;
+ #include <TasmotaSerial.h>
+ TasmotaSerial *TCPSerial = nullptr;
+ 
++#ifdef USE_PLUM_STATUS_FALLBACK
++#include "include/plum_status_fallback.h"
++static PlumStatus::Parser plum_parser;
++static PlumStatus::PrivacyGate plum_privacy;
++static PlumStatus::Ownership plum_owner;
++static uint8_t plum_status_cache[80];
++static size_t plum_status_len=0;
++static uint32_t plum_cache_time=0;
++static uint32_t plum_status_sent=0, plum_version_sent=0;
++static bool PlumHasTcpClient(void) {
++  for(uint32_t i=0;i<nitems(client_tcp);i++) if(client_tcp[i].connected()) return true;
++  return false;
++}
++// Network API calls stay out of the byte receive loop.
++static void PlumUpdateStatus(void) {
++  bool connected=(WiFi.status()==WL_CONNECTED);
++  IPAddress ip=connected?WiFi.localIP():IPAddress(0,0,0,0);
++  IPAddress mask=connected?WiFi.subnetMask():IPAddress(255,255,255,0);
++  IPAddress gw=connected?WiFi.gatewayIP():IPAddress(0,0,0,0);
++  String ssid=connected?WiFi.SSID():String();
++  uint8_t enc=0; // Unknown unless a matching cached scan result is present.
++  if(connected) {
++    int count=WiFi.scanComplete();
++    const uint8_t *bssid=WiFi.BSSID();
++    for(int i=0;bssid && i<count;i++) {
++      const uint8_t *scan=WiFi.BSSID(i);
++      if(!scan || memcmp(bssid,scan,6) || WiFi.SSID(i)!=ssid) continue;
++      switch(WiFi.encryptionType(i)) {
++        case ENC_TYPE_NONE: enc=1;break;
++        case ENC_TYPE_WEP: enc=2;break;
++        case ENC_TYPE_TKIP: enc=3;break;
++        case ENC_TYPE_CCMP: enc=4;break;
++        default: break;
++      }
++      break;
++    }
++  }
++  uint8_t a[4],m[4],g[4];
++  for(uint8_t i=0;i<4;i++) {a[i]=ip[i];m[i]=mask[i];g[i]=gw[i];}
++  plum_status_len=PlumStatus::network(plum_status_cache,a,m,g,connected,
++    MqttIsConnected(),enc,connected?WifiGetRssiAsQuality(WiFi.RSSI()):0,
++    ssid.c_str(),ssid.length());
++  plum_cache_time=millis();
++}
++static void PlumObserveStatus(uint8_t byte) {
++  uint32_t now=millis();
++  if(!plum_parser.feed(byte,now)) return;
++  const uint8_t *h=plum_parser.h;
++  plum_owner.observe(h,plum_parser.len,now);
++  if(!plum_owner.permit(now,h,plum_parser.len)) return;
++  // A queued byte or waiting TCP connection takes precedence over fallback.
++  if(TCPSerial->available() || PlumHasTcpClient() || (server_tcp && server_tcp->hasClient())) return;
++  if(h[7]==0x40) {
++    uint8_t out[25];
++    size_t n=PlumStatus::version(out,TASMOTA_VERSION);
++    TCPSerial->write(out,n);
++    ++plum_version_sent;
++  } else if(plum_status_len && uint32_t(now-plum_cache_time)<=2500) {
++    TCPSerial->write(plum_status_cache,plum_status_len);
++    plum_owner.last_status=now;
++    ++plum_status_sent;
++  }
++}
++
++#endif
++
++
+ const char kTCPCommands[] PROGMEM = "TCP" "|"    // prefix
+   "Start" "|" "Baudrate" "|" "Config" "|" "Connect"
++#ifdef USE_PLUM_STATUS_FALLBACK
++  "|" "PlumStatus"
++#endif
+   ;
+ 
+ void (* const TCPCommand[])(void) PROGMEM = {
+   &CmndTCPStart, &CmndTCPBaudrate, &CmndTCPConfig, &CmndTCPConnect
++#ifdef USE_PLUM_STATUS_FALLBACK
++  , &CmndTCPPlumStatus
++#endif
+   };
+ 
+ //
+@@ -104,20 +177,29 @@ void TCPLoop(void)
+     }
+   }
+ 
++#ifdef USE_PLUM_STATUS_FALLBACK
++  plum_owner.sample(millis(),PlumHasTcpClient());
++#endif
++
+   do {
+     busy = false;       // exit loop if no data was transferred
+ 
+     // start reading the UART, this buffer can quickly overflow
+     buf_len = 0;
+-    while ((buf_len < TCP_BRIDGE_BUF_SIZE) && (TCPSerial->available())) {
++    while ((buf_len <= TCP_BRIDGE_BUF_SIZE-8) && (TCPSerial->available())) {
+       c = TCPSerial->read();
+       if (c >= 0) {
++#ifdef USE_PLUM_STATUS_FALLBACK
++        PlumObserveStatus(c);
++        buf_len += plum_privacy.feed(c,millis(),tcp_buf+buf_len);
++#else
+         tcp_buf[buf_len++] = c;
++#endif
+         busy = true;
+       }
+     }
+     if (buf_len > 0) {
+-      AddLog(LOG_LEVEL_DEBUG_MORE, PSTR(D_LOG_TCP "from MCU: %*_H"), buf_len, tcp_buf);
++      AddLog(LOG_LEVEL_DEBUG_MORE, PSTR(D_LOG_TCP "from MCU: %d bytes"), buf_len);
+ 
+       for (uint32_t i=0; i<nitems(client_tcp); i++) {
+         WiFiClient &client = client_tcp[i];
+@@ -137,7 +219,7 @@ void TCPLoop(void)
+         }
+       }
+       if (buf_len > 0) {
+-        AddLog(LOG_LEVEL_DEBUG_MORE, PSTR(D_LOG_TCP "to MCU/%d: %*_H"), i+1, buf_len, tcp_buf);
++        AddLog(LOG_LEVEL_DEBUG_MORE, PSTR(D_LOG_TCP "to MCU/%d: %d bytes"), i+1, buf_len);
+         TCPSerial->write(tcp_buf, buf_len);
+       }
+     }
+@@ -148,6 +230,15 @@ void TCPLoop(void)
+ 
+ /********************************************************************************************/
+ 
++#ifdef USE_PLUM_STATUS_FALLBACK
++void CmndTCPPlumStatus(void) {
++  Response_P(PSTR("{\"TCPPlumStatus\":{\"TcpClient\":%u,\"External\":%u,\"MasterSeen\":%u,\"StatusSent\":%u,\"VersionSent\":%u,\"ConfigBlocked\":%u,\"Truncated\":%u}}"),
++    (unsigned)PlumHasTcpClient(),(unsigned)plum_owner.external,
++    (unsigned)plum_owner.seen,plum_status_sent,plum_version_sent,
++    plum_privacy.dropped,plum_privacy.truncated);
++}
++#endif
++
+ void TCPInit(void) {
+   if (PinUsed(GPIO_TCP_RX) && PinUsed(GPIO_TCP_TX)) {
+     if (0 == (0x80 & Settings->tcp_config)) {  // !0x80 means unitialized
+@@ -310,6 +401,11 @@ bool Xdrv41(uint32_t function)
+       case FUNC_LOOP:
+         TCPLoop();
+         break;
++#ifdef USE_PLUM_STATUS_FALLBACK
++      case FUNC_EVERY_SECOND:
++        PlumUpdateStatus();
++        break;
++#endif
+       case FUNC_COMMAND:
+         result = DecodeCommand(kTCPCommands, TCPCommand);
+         break;

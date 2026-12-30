@@ -1,0 +1,8 @@
+/archive/
+/plum-bridge.bin
+/plum-bridge.bin.gz
+/SHA256SUMS
+/source/build.log
+/upstream/
+/dist/
+__pycache__/
